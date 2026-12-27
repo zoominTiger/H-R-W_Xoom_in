@@ -1,0 +1,101 @@
+name: HYROX 30s Ticket Watcher
+
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: hyrox-watch
+  cancel-in-progress: false
+
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - name: Check HYROX tickets every 30s (9 rounds)
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          python3 - <<'PY'
+          import json, os, re, sys, time, urllib.error, urllib.parse, urllib.request
+
+          URL = "https://korea.hyrox.com/checkout/6af6c35b8903d540419b3889"
+          EVENT_ID = "6af6c35b8903d540419b3889"
+          TARGET_IDS = {
+              "6af6c35b499fe9c637720c38": ("5/13(목) 남성 오픈 싱글", "SOLO_OPEN_M"),
+              "6af6c35b499fe9c637720c44": ("5/14(금) 남성 오픈 싱글", "SOLO_OPEN_M"),
+              "6af6c35b499fe9c637720c50": ("5/15(토) 남성 오픈 싱글", "SOLO_OPEN_M"),
+              "6af6c35b499fe9c637720c46": ("5/14(금) 남성 프로 싱글", "SOLO_PRO_M"),
+              "6af6c35b499fe9c637720ca2": ("5/15(토) 남성 프로 더블", "DOUBLES_PRO_M"),
+          }
+          TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+          CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+
+          def send_tg(msg):
+              if not TOKEN or not CHAT_ID:
+                  print("Missing Telegram secrets", file=sys.stderr)
+                  return
+              api = f"https://api.telegram.org/bot{TOKEN}/sendMessage"
+              data = urllib.parse.urlencode({"chat_id": CHAT_ID, "text": msg}).encode("utf-8")
+              urllib.request.urlopen(urllib.request.Request(api, data=data, method="POST"), timeout=15).read()
+
+          def check_once():
+              req = urllib.request.Request(URL, headers={
+                  "Accept": "text/html,application/xhtml+xml",
+                  "Accept-Encoding": "identity",
+                  "User-Agent": "Mozilla/5.0 (compatible; PersonalTicketWatcher/1.0)",
+              })
+              with urllib.request.urlopen(req, timeout=20) as r:
+                  raw = r.read(2_097_153)
+              html = raw.decode("utf-8", errors="replace")
+              m = re.search(r'<script id="__NEXT_DATA__" type="application/json">(.*?)</script>', html)
+              if not m:
+                  raise ValueError("missing __NEXT_DATA__")
+              event = json.loads(m.group(1)).get("props", {}).get("pageProps", {}).get("event", {})
+              if event.get("_id") != EVENT_ID:
+                  raise ValueError("event mismatch")
+              found = {}
+              for t in event.get("tickets", []):
+                  tid = t.get("id")
+                  if tid in TARGET_IDS:
+                      name = t.get("name", "")
+                      if "ADAPTIVE" in name.upper():
+                          continue
+                      label, expected = TARGET_IDS[tid]
+                      if (t.get("meta") or {}).get("competition_class_matching_key") != expected:
+                          continue
+                      if type(t.get("active")) is bool and type(t.get("v")) is int:
+                          found[tid] = {"label": label, "price": t.get("price"), "active": t["active"], "v": t["v"]}
+              return found
+
+          last_open = {}
+          for i in range(9):
+              try:
+                  found = check_once()
+                  newly = []
+                  summary = []
+                  for tid, info in found.items():
+                      is_open = info["active"] and info["v"] > 0
+                      if is_open and not last_open.get(tid, False):
+                          newly.append(info)
+                      last_open[tid] = is_open
+                      summary.append(f"{info['label']}:{info['v']}")
+                  print(f"[{i+1}/9] " + " | ".join(summary), flush=True)
+                  if newly:
+                      lines = ["🚨 하이록스 인천 취소표 떴어요! (GitHub)"]
+                      for x in newly:
+                          p = f"₩{x['price']:,}" if isinstance(x.get("price"), int) else "가격 미확인"
+                          lines.append(f"- {x['label']} ({x['v']}장, {p})")
+                      lines.append(URL)
+                      send_tg("\n".join(lines))
+              except urllib.error.HTTPError as e:
+                  print(f"[{i+1}/9] HTTP {e.code} — stop round", file=sys.stderr, flush=True)
+                  break
+              except Exception as e:
+                  print(f"[{i+1}/9] error: {e}", file=sys.stderr, flush=True)
+              if i < 8:
+                  time.sleep(30)
+          PY
